@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -92,7 +92,7 @@ def evaluate_15(df: pd.DataFrame, htf_df: pd.DataFrame):
     results = {}
     vetoes = []
 
-    # 1–9: Core direction & momentum
+    # 1-9: Core direction & momentum
     ema9 = close.ewm(span=9).mean()
     ema21 = close.ewm(span=21).mean()
     results["01. EMA 9/21 Crossover"] = "CALL" if ema9.iloc[-1] > ema21.iloc[-1] else "PUT"
@@ -133,7 +133,7 @@ def evaluate_15(df: pd.DataFrame, htf_df: pd.DataFrame):
 
     results["09. Candle Body Direction"] = "CALL" if close.iloc[-1] > open_p.iloc[-1] else "PUT"
 
-    # 10–15: Loss-prevention & veto filters
+    # 10-15: Loss-prevention & veto filters
     adx = compute_adx(high, low, close, 14)
     if adx < 20:
         results["10. ADX Chop Filter"] = "WAIT"
@@ -215,7 +215,10 @@ if st.button("GENERATE AI ANALYSIS", use_container_width=True):
         else:
             label, css, strength = "⏸ WAIT (PROTECTED)", "wait", "NO TRADE ZONE"
 
-        next_entry = (datetime.now() + timedelta(minutes=1)).replace(second=0, microsecond=0)
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        next_entry = (datetime.now(timezone.utc).astimezone(ist_tz) + timedelta(minutes=1)).replace(
+            second=0, microsecond=0
+        )
 
         st.markdown(
             f"""
@@ -224,7 +227,7 @@ if st.button("GENERATE AI ANALYSIS", use_container_width=True):
                 <div class="{css}">{label}</div>
                 <hr style="border-color:#1f3b5c;">
                 <b>Market:</b> {market_label} | <b>Expiry:</b> {interval}<br>
-                <b>Next Entry:</b> {next_entry.strftime('%H:%M:%S')}<br>
+                <b>Next Entry (IST):</b> {next_entry.strftime('%I:%M:%S %p')}<br>
                 <b>Strength:</b> {strength} ({agree}/15 aligned)<br>
                 <b>Votes:</b> {calls} CALL / {puts} PUT / {15 - calls - puts} WAIT<br>
                 <b>ADX:</b> {adx:.1f} | <b>RSI:</b> {rsi:.1f}
