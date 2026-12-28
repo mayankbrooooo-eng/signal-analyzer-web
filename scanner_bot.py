@@ -8,7 +8,7 @@ import requests
 import yfinance as yf
 
 # ====== TELEGRAM CONFIG ======
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9031323080:AAFDduzp_oxxQRpzJkfulDc2aeEqlEXR8zg")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID")
 
 # ====== SCANNER CONFIG ======
