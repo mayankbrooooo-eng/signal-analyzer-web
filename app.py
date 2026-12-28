@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -46,28 +47,40 @@ st.markdown(
 )
 
 st.title("15-Strategy Market Analyzer v4")
-st.caption("Auto S/R • Chart Markers • Session Filter • 3-TF Confluence • Logger")
+st.caption("Auto S/R • Pending Queue • Daily CSV Logger • 3-TF Confluence")
 
-if "trade_log" not in st.session_state:
-    st.session_state.trade_log = []
+IST = timezone(timedelta(hours=5, minutes=30))
+LOG_FILE = Path("trade_logs_daily.csv")
+LOG_COLUMNS = [
+    "date_ist",
+    "time_ist",
+    "market",
+    "tf",
+    "signal",
+    "confidence",
+    "regime",
+    "backtest",
+    "result",
+]
+
+if "pending_trades" not in st.session_state:
+    st.session_state.pending_trades = []
 if "last_signal" not in st.session_state:
     st.session_state.last_signal = None
 
 
 def get_market_session_ist():
-    ist = timezone(timedelta(hours=5, minutes=30))
-    now_ist = datetime.now(timezone.utc).astimezone(ist)
+    now_ist = datetime.now(timezone.utc).astimezone(IST)
     h = now_ist.hour + now_ist.minute / 60.0
     if 18.5 <= h < 22.5:
         return "🔥 LONDON + NY OVERLAP (Best Liquidity)", now_ist
-    elif 13.5 <= h < 18.5:
+    if 13.5 <= h < 18.5:
         return "🟢 LONDON SESSION (Good Volatility)", now_ist
-    elif 22.5 <= h or h < 2.5:
+    if 22.5 <= h or h < 2.5:
         return "🟡 NY LATE SESSION (Moderate)", now_ist
-    elif 5.5 <= h < 13.5:
+    if 5.5 <= h < 13.5:
         return "🔵 ASIAN SESSION (Watch for Ranges)", now_ist
-    else:
-        return "⚠️ DEAD HOURS (Low Volume / Fakeout Risk)", now_ist
+    return "⚠️ DEAD HOURS (Low Volume / Fakeout Risk)", now_ist
 
 
 session_text, now_ist_dt = get_market_session_ist()
@@ -96,7 +109,7 @@ with col2:
     interval = st.selectbox("Timeframe", ["1m", "5m", "15m"], index=0)
 
 use_binance = st.toggle("Use Binance Live Feed (Crypto only)", value=True)
-strict_mode = st.toggle("Strict Loss-Prevention Mode (Hard Veto)", value=True)
+strict_mode = st.toggle("Strict Loss-Prevention Mode (Hard Veto)", value=False)
 htf1, htf2 = TF_CHAIN[interval]
 
 
@@ -163,9 +176,7 @@ def get_tf_bias(df: pd.DataFrame) -> str:
 
 def find_support_resistance(df: pd.DataFrame, window: int = 40):
     recent = df.tail(window)
-    res_level = float(recent["High"].max())
-    sup_level = float(recent["Low"].min())
-    return sup_level, res_level
+    return float(recent["Low"].min()), float(recent["High"].max())
 
 
 def evaluate_slice(sub: pd.DataFrame, htf1_bias: str = "WAIT", htf2_bias: str = "WAIT"):
@@ -256,7 +267,6 @@ def evaluate_slice(sub: pd.DataFrame, htf1_bias: str = "WAIT", htf2_bias: str = 
         if htf2_bias in ("CALL", "PUT") and raw_sig != htf2_bias:
             vetoes.append(f"Counter-trend vs {htf2} ({htf2_bias})")
 
-    # Confidence %
     dom_w = max(call_w, put_w)
     conf = int(min(98, max(0, (dom_w / total_w) * 100 - len(vetoes) * 12)))
     if raw_sig == "WAIT":
@@ -291,6 +301,34 @@ def quick_backtest_with_markers(df: pd.DataFrame, lookback: int = 80):
     return wins, losses, rate, (call_x, call_y, put_x, put_y)
 
 
+def load_trade_log() -> pd.DataFrame:
+    if LOG_FILE.exists():
+        try:
+            df_log = pd.read_csv(LOG_FILE)
+            for col in LOG_COLUMNS:
+                if col not in df_log.columns:
+                    df_log[col] = ""
+            return df_log[LOG_COLUMNS]
+        except Exception:
+            pass
+    return pd.DataFrame(columns=LOG_COLUMNS)
+
+
+def append_trade_log(entry: dict) -> pd.DataFrame:
+    df_log = load_trade_log()
+    row = pd.DataFrame([{col: entry.get(col, "") for col in LOG_COLUMNS}])
+    df_log = pd.concat([df_log, row], ignore_index=True)
+    df_log.to_csv(LOG_FILE, index=False)
+    return df_log
+
+
+def add_to_pending_queue(trade: dict):
+    trade_id = f"{trade['market']}|{trade['tf']}|{trade['signal']}|{trade['time_ist']}"
+    existing_ids = {t["id"] for t in st.session_state.pending_trades}
+    if trade_id not in existing_ids:
+        st.session_state.pending_trades.append({"id": trade_id, **trade})
+
+
 if st.button("GENERATE AI ANALYSIS", use_container_width=True):
     with st.spinner("Scanning 3 timeframes, mapping S/R & running backtest..."):
         df, source = fetch_market_data(market_label, interval, use_binance)
@@ -304,19 +342,24 @@ if st.button("GENERATE AI ANALYSIS", use_container_width=True):
         raw_sig, vetoes, adx, rsi, regime, call_w, put_w, conf, votes = evaluate_slice(df, b_h1, b_h2)
         final_sig = "WAIT" if (strict_mode and vetoes) else raw_sig
 
-        ist = timezone(timedelta(hours=5, minutes=30))
-        next_entry = (datetime.now(timezone.utc).astimezone(ist) + timedelta(minutes=1)).replace(second=0, microsecond=0)
+        now_ist = datetime.now(timezone.utc).astimezone(IST)
+        next_entry = (now_ist + timedelta(minutes=1)).replace(second=0, microsecond=0)
         wins, losses, win_rate, (cx, cy, px, py) = quick_backtest_with_markers(df, lookback=80)
         sup_lvl, res_lvl = find_support_resistance(df, window=40)
 
-        st.session_state.last_signal = {
+        payload = {
+            "date_ist": now_ist.strftime("%Y-%m-%d"),
             "time_ist": next_entry.strftime("%I:%M:%S %p"),
             "market": market_label,
             "tf": interval,
             "signal": final_sig,
+            "confidence": f"{conf}%",
             "regime": regime,
             "backtest": f"{wins}W-{losses}L ({win_rate:.1f}%)",
         }
+        st.session_state.last_signal = payload
+        if final_sig in ("CALL", "PUT"):
+            add_to_pending_queue(payload)
 
         if final_sig == "CALL":
             label, css = "▲ CALL", "call"
@@ -347,7 +390,7 @@ if st.button("GENERATE AI ANALYSIS", use_container_width=True):
 
         if vetoes:
             st.markdown(
-                "<div class='veto-box'><b>Vetoes Triggered:</b><br>"
+                "<div class='veto-box'><b>Vetoes / Warnings:</b><br>"
                 + "<br>".join(f"• {v}" for v in vetoes)
                 + "</div>",
                 unsafe_allow_html=True,
@@ -368,11 +411,9 @@ if st.button("GENERATE AI ANALYSIS", use_container_width=True):
                 )
             ]
         )
-        # Auto S/R lines
         fig.add_hline(y=res_lvl, line_dash="dash", line_color="#ff5252", annotation_text="Resistance")
         fig.add_hline(y=sup_lvl, line_dash="dash", line_color="#00e676", annotation_text="Support")
 
-        # Backtest entry arrows inside visible window
         vis_start = chart_df.index[0]
         vcx = [x for x in cx if x >= vis_start]
         vcy = [y for x, y in zip(cx, cy) if x >= vis_start]
@@ -394,30 +435,84 @@ if st.button("GENERATE AI ANALYSIS", use_container_width=True):
                 badge = "🟢" if v == "CALL" else ("🔴" if v == "PUT" else "🟡")
                 st.write(f"{badge} **{k}** — `{v}`")
 
-# --- Paper-Trade Logger ---
+# --- Pending Multi-Market Queue ---
 st.divider()
-st.subheader("Paper-Trade Win/Loss Logger")
-if st.session_state.last_signal:
-    ls = st.session_state.last_signal
-    st.caption(f"Last scanned: {ls['market']} {ls['tf']} | {ls['signal']} @ {ls['time_ist']}")
-    c_win, c_loss, c_clear = st.columns(3)
-    if c_win.button("Save WIN", use_container_width=True):
-        st.session_state.trade_log.append({**ls, "result": "WIN"})
-    if c_loss.button("Save LOSS", use_container_width=True):
-        st.session_state.trade_log.append({**ls, "result": "LOSS"})
-    if c_clear.button("Clear Log", use_container_width=True):
-        st.session_state.trade_log = []
+st.subheader("Pending Multi-Market Queue (Settle Any Market Anytime)")
 
-if st.session_state.trade_log:
-    log_df = pd.DataFrame(st.session_state.trade_log)
-    total_t = len(log_df)
-    w_t = int((log_df["result"] == "WIN").sum())
-    st.metric("Session Win Rate", f"{(w_t / total_t * 100):.1f}%", f"{w_t}W / {total_t - w_t}L")
-    st.dataframe(log_df, use_container_width=True)
+if st.session_state.pending_trades:
+    for idx, item in enumerate(list(st.session_state.pending_trades)):
+        c_info, c_w, c_l, c_x = st.columns([4, 1, 1, 1])
+        c_info.write(
+            f"**{item['market']}** `{item['tf']}` • **{item['signal']}** ({item['confidence']}) @ {item['time_ist']}"
+        )
+        if c_w.button("WIN", key=f"win_{item['id']}_{idx}", use_container_width=True):
+            append_trade_log({**item, "result": "WIN"})
+            st.session_state.pending_trades.pop(idx)
+            st.rerun()
+        if c_l.button("LOSS", key=f"loss_{item['id']}_{idx}", use_container_width=True):
+            append_trade_log({**item, "result": "LOSS"})
+            st.session_state.pending_trades.pop(idx)
+            st.rerun()
+        if c_x.button("✕", key=f"drop_{item['id']}_{idx}", use_container_width=True):
+            st.session_state.pending_trades.pop(idx)
+            st.rerun()
+else:
+    st.caption("Koi pending CALL/PUT trade nahi hai. Analysis generate karte hi yahan add ho jayega.")
+
+# --- Daily Persistent CSV Logger ---
+st.divider()
+st.subheader("Daily Persistent Trade Logger (CSV)")
+
+today_str = datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d")
+full_log_df = load_trade_log()
+
+if not full_log_df.empty:
+    available_dates = sorted(full_log_df["date_ist"].dropna().unique().tolist(), reverse=True)
+    filter_options = [f"Today ({today_str})", "All Dates"] + [d for d in available_dates if d != today_str]
+    selected_view = st.selectbox("View Logs By Date", filter_options, index=0)
+
+    if selected_view.startswith("Today ("):
+        view_df = full_log_df[full_log_df["date_ist"] == today_str].copy()
+    elif selected_view == "All Dates":
+        view_df = full_log_df.copy()
+    else:
+        view_df = full_log_df[full_log_df["date_ist"] == selected_view].copy()
+
+    if not view_df.empty:
+        total_t = len(view_df)
+        w_t = int((view_df["result"] == "WIN").sum())
+        l_t = int((view_df["result"] == "LOSS").sum())
+        win_pct = (w_t / total_t * 100) if total_t else 0.0
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Win Rate", f"{win_pct:.1f}%")
+        m2.metric("Wins", w_t)
+        m3.metric("Losses", l_t)
+
+        summary = (
+            view_df.groupby("market")["result"]
+            .agg(
+                Trades="count",
+                Wins=lambda s: int((s == "WIN").sum()),
+                Losses=lambda s: int((s == "LOSS").sum()),
+            )
+            .reset_index()
+        )
+        summary["Win %"] = (summary["Wins"] / summary["Trades"].replace(0, np.nan) * 100).round(1)
+        st.markdown("**Multi-Market Breakdown**")
+        st.dataframe(summary, use_container_width=True, hide_index=True)
+
+        st.markdown("**Trade History**")
+        st.dataframe(view_df.iloc[::-1], use_container_width=True, hide_index=True)
+    else:
+        st.info(f"No trades logged for {selected_view} yet.")
+
     st.download_button(
-        "Download Paper-Trade CSV",
-        data=log_df.to_csv(index=False).encode("utf-8"),
-        file_name="paper_trades.csv",
+        "Download Daily Persistent CSV",
+        data=full_log_df.to_csv(index=False).encode("utf-8"),
+        file_name="trade_logs_daily.csv",
         mime="text/csv",
         use_container_width=True,
     )
+else:
+    st.info("Abhi tak koi trade CSV mein save nahi hua hai.")
