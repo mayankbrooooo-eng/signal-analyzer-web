@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -7,10 +6,7 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="15-Strategy Analyzer v5", layout="centered")
-
-LOG_FILE = Path("daily_accuracy_log.csv")
-IST = timezone(timedelta(hours=5, minutes=30))
+st.set_page_config(page_title="15-Strategy Analyzer v4", layout="centered")
 
 st.markdown(
     """
@@ -35,45 +31,50 @@ st.markdown(
         color: #ffd6d6;
         font-size: 14px;
     }
+    .session-badge {
+        background-color: #162436;
+        border: 1px solid #2b4c73;
+        padding: 8px 12px;
+        border-radius: 8px;
+        font-size: 13px;
+        color: #c5dcf5;
+        margin-bottom: 10px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
+st.title("15-Strategy Market Analyzer v4")
+st.caption("Auto S/R • Chart Markers • Session Filter • 3-TF Confluence • Logger")
 
-def load_saved_log() -> pd.DataFrame:
-    if LOG_FILE.exists():
-        try:
-            df = pd.read_csv(LOG_FILE)
-            if not df.empty:
-                return df
-        except Exception:
-            pass
-    return pd.DataFrame(columns=["date_ist", "time_ist", "market", "tf", "signal", "regime", "confidence", "result"])
+if "trade_log" not in st.session_state:
+    st.session_state.trade_log = []
+if "last_signal" not in st.session_state:
+    st.session_state.last_signal = None
 
 
-def save_trade_result(item: dict, result: str):
-    now_ist = datetime.now(timezone.utc).astimezone(IST)
-    row = {
-        "date_ist": now_ist.strftime("%Y-%m-%d"),
-        "time_ist": item["time_ist"],
-        "market": item["market"],
-        "tf": item["tf"],
-        "signal": item["signal"],
-        "regime": item["regime"],
-        "confidence": item["confidence"],
-        "result": result,
-    }
-    df = load_saved_log()
-    df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
-    df.to_csv(LOG_FILE, index=False)
+def get_market_session_ist():
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime.now(timezone.utc).astimezone(ist)
+    h = now_ist.hour + now_ist.minute / 60.0
+    if 18.5 <= h < 22.5:
+        return "🔥 LONDON + NY OVERLAP (Best Liquidity)", now_ist
+    elif 13.5 <= h < 18.5:
+        return "🟢 LONDON SESSION (Good Volatility)", now_ist
+    elif 22.5 <= h or h < 2.5:
+        return "🟡 NY LATE SESSION (Moderate)", now_ist
+    elif 5.5 <= h < 13.5:
+        return "🔵 ASIAN SESSION (Watch for Ranges)", now_ist
+    else:
+        return "⚠️ DEAD HOURS (Low Volume / Fakeout Risk)", now_ist
 
 
-if "pending_queue" not in st.session_state:
-    st.session_state.pending_queue = []
-
-st.title("15-Strategy Market Analyzer v5")
-st.caption("Pending Queue • Daily Persistent Accuracy • S/R Proximity & Doji Guard")
+session_text, now_ist_dt = get_market_session_ist()
+st.markdown(
+    f"<div class='session-badge'><b>Live Clock (IST):</b> {now_ist_dt.strftime('%I:%M %p')} &nbsp;|&nbsp; <b>Session:</b> {session_text}</div>",
+    unsafe_allow_html=True,
+)
 
 MARKETS = {
     "BTC/USD": {"yf": "BTC-USD", "binance": "BTCUSDT"},
@@ -82,7 +83,11 @@ MARKETS = {
     "GBP/USD": {"yf": "GBPUSD=X", "binance": None},
     "USD/JPY": {"yf": "USDJPY=X", "binance": None},
 }
-TF_CHAIN = {"1m": ("5m", "15m"), "5m": ("15m", "1h"), "15m": ("1h", "4h")}
+TF_CHAIN = {
+    "1m": ("5m", "15m"),
+    "5m": ("15m", "1h"),
+    "15m": ("1h", "4h"),
+}
 
 col1, col2 = st.columns(2)
 with col1:
@@ -92,7 +97,6 @@ with col2:
 
 use_binance = st.toggle("Use Binance Live Feed (Crypto only)", value=True)
 strict_mode = st.toggle("Strict Loss-Prevention Mode (Hard Veto)", value=True)
-min_conf_gate = st.slider("Min Confidence Gate (%)", min_value=40, max_value=85, value=60, step=5)
 htf1, htf2 = TF_CHAIN[interval]
 
 
@@ -159,7 +163,9 @@ def get_tf_bias(df: pd.DataFrame) -> str:
 
 def find_support_resistance(df: pd.DataFrame, window: int = 40):
     recent = df.tail(window)
-    return float(recent["Low"].min()), float(recent["High"].max())
+    res_level = float(recent["High"].max())
+    sup_level = float(recent["Low"].min())
+    return sup_level, res_level
 
 
 def evaluate_slice(sub: pd.DataFrame, htf1_bias: str = "WAIT", htf2_bias: str = "WAIT"):
@@ -220,29 +226,25 @@ def evaluate_slice(sub: pd.DataFrame, htf1_bias: str = "WAIT", htf2_bias: str = 
 
     if atr_ratio >= 1.8:
         regime = "SPIKE (High Risk)"
-        vetoes.append(f"Spike ({atr_ratio:.1f}x ATR)")
+        vetoes.append(f"Abnormal volatility spike ({atr_ratio:.1f}x ATR)")
     elif adx < 20:
         regime = "RANGE / CHOP"
-        vetoes.append(f"ADX {adx:.1f} < 20")
+        vetoes.append(f"Low trend strength (ADX {adx:.1f} < 20)")
     else:
         regime = "TREND"
 
     rng = max(float(h.iloc[-1] - l.iloc[-1]), 1e-9)
-    body = abs(float(c.iloc[-1] - o.iloc[-1]))
-    if body / rng < 0.20:
-        vetoes.append("Doji / weak candle body")
-
     up_wick = float(h.iloc[-1] - max(o.iloc[-1], c.iloc[-1]))
     dn_wick = float(min(o.iloc[-1], c.iloc[-1]) - l.iloc[-1])
     if up_wick / rng > 0.45:
-        vetoes.append("Upper wick trap")
+        vetoes.append("Heavy upper wick trap")
     elif dn_wick / rng > 0.45:
-        vetoes.append("Lower wick trap")
+        vetoes.append("Heavy lower wick trap")
 
     bb_w = (4 * std20) / sma20.replace(0, np.nan)
     bb_avg = bb_w.rolling(20).mean().iloc[-1]
     if pd.notna(bb_avg) and bb_avg > 0 and bb_w.iloc[-1] < bb_avg * 0.65:
-        vetoes.append("Bollinger squeeze")
+        vetoes.append("Bollinger squeeze (fakeout risk)")
 
     if rsi >= 72 or rsi <= 28:
         vetoes.append(f"RSI exhaustion ({rsi:.1f})")
@@ -250,24 +252,17 @@ def evaluate_slice(sub: pd.DataFrame, htf1_bias: str = "WAIT", htf2_bias: str = 
     raw_sig = "CALL" if call_w >= 6.5 else ("PUT" if put_w >= 6.5 else "WAIT")
     if raw_sig in ("CALL", "PUT"):
         if htf1_bias in ("CALL", "PUT") and raw_sig != htf1_bias:
-            vetoes.append(f"VS {htf1} ({htf1_bias})")
+            vetoes.append(f"Counter-trend vs {htf1} ({htf1_bias})")
         if htf2_bias in ("CALL", "PUT") and raw_sig != htf2_bias:
-            vetoes.append(f"VS {htf2} ({htf2_bias})")
+            vetoes.append(f"Counter-trend vs {htf2} ({htf2_bias})")
 
-    # S/R proximity check
-    sup_lvl, res_lvl = find_support_resistance(sub, window=40)
-    atr_val = max(float(atr.iloc[-1]) if pd.notna(atr.iloc[-1]) else 0.0, 1e-9)
-    if raw_sig == "CALL" and abs(res_lvl - float(c.iloc[-1])) < atr_val * 0.4:
-        vetoes.append("Too close to Resistance")
-    if raw_sig == "PUT" and abs(float(c.iloc[-1]) - sup_lvl) < atr_val * 0.4:
-        vetoes.append("Too close to Support")
-
+    # Confidence %
     dom_w = max(call_w, put_w)
     conf = int(min(98, max(0, (dom_w / total_w) * 100 - len(vetoes) * 12)))
     if raw_sig == "WAIT":
         conf = min(conf, 40)
 
-    return raw_sig, vetoes, adx, rsi, regime, call_w, put_w, conf, votes, sup_lvl, res_lvl
+    return raw_sig, vetoes, adx, rsi, regime, call_w, put_w, conf, votes
 
 
 def quick_backtest_with_markers(df: pd.DataFrame, lookback: int = 80):
@@ -276,7 +271,7 @@ def quick_backtest_with_markers(df: pd.DataFrame, lookback: int = 80):
     end_idx = len(df) - 2
     start_idx = max(60, end_idx - lookback)
     for i in range(start_idx, end_idx):
-        sig, vetoes, _, _, _, _, _, _, _, _, _ = evaluate_slice(df.iloc[: i + 1])
+        sig, vetoes, _, _, _, _, _, _, _ = evaluate_slice(df.iloc[: i + 1])
         if sig == "WAIT" or vetoes:
             continue
         if sig == "CALL":
@@ -293,11 +288,11 @@ def quick_backtest_with_markers(df: pd.DataFrame, lookback: int = 80):
             losses += 1
     total = wins + losses
     rate = (wins / total * 100) if total > 0 else 0.0
-    return wins, losses, total, rate, (call_x, call_y, put_x, put_y)
+    return wins, losses, rate, (call_x, call_y, put_x, put_y)
 
 
-if st.button("GENERATE AI ANALYSIS & ADD TO QUEUE", use_container_width=True):
-    with st.spinner("Scanning 3 timeframes & running backtest..."):
+if st.button("GENERATE AI ANALYSIS", use_container_width=True):
+    with st.spinner("Scanning 3 timeframes, mapping S/R & running backtest..."):
         df, source = fetch_market_data(market_label, interval, use_binance)
         df_h1, _ = fetch_market_data(market_label, htf1, use_binance)
         df_h2, _ = fetch_market_data(market_label, htf2, use_binance)
@@ -306,37 +301,29 @@ if st.button("GENERATE AI ANALYSIS & ADD TO QUEUE", use_container_width=True):
         st.warning("Not enough candle data right now.")
     else:
         b_h1, b_h2 = get_tf_bias(df_h1), get_tf_bias(df_h2)
-        raw_sig, vetoes, adx, rsi, regime, call_w, put_w, conf, votes, sup_lvl, res_lvl = evaluate_slice(df, b_h1, b_h2)
+        raw_sig, vetoes, adx, rsi, regime, call_w, put_w, conf, votes = evaluate_slice(df, b_h1, b_h2)
+        final_sig = "WAIT" if (strict_mode and vetoes) else raw_sig
 
-        final_sig = raw_sig
-        if strict_mode and vetoes:
-            final_sig = "WAIT"
-        if final_sig != "WAIT" and conf < min_conf_gate:
-            vetoes.append(f"Confidence {conf}% < gate {min_conf_gate}%")
-            final_sig = "WAIT"
+        ist = timezone(timedelta(hours=5, minutes=30))
+        next_entry = (datetime.now(timezone.utc).astimezone(ist) + timedelta(minutes=1)).replace(second=0, microsecond=0)
+        wins, losses, win_rate, (cx, cy, px, py) = quick_backtest_with_markers(df, lookback=80)
+        sup_lvl, res_lvl = find_support_resistance(df, window=40)
 
-        now_ist = datetime.now(timezone.utc).astimezone(IST)
-        next_entry = (now_ist + timedelta(minutes=1)).replace(second=0, microsecond=0)
-        wins, losses, bt_total, win_rate, (cx, cy, px, py) = quick_backtest_with_markers(df, lookback=80)
+        st.session_state.last_signal = {
+            "time_ist": next_entry.strftime("%I:%M:%S %p"),
+            "market": market_label,
+            "tf": interval,
+            "signal": final_sig,
+            "regime": regime,
+            "backtest": f"{wins}W-{losses}L ({win_rate:.1f}%)",
+        }
 
-        entry_id = f"{now_ist.strftime('%H%M%S')}-{market_label}-{interval}"
-        st.session_state.pending_queue.insert(
-            0,
-            {
-                "id": entry_id,
-                "time_ist": next_entry.strftime("%I:%M:%S %p"),
-                "market": market_label,
-                "tf": interval,
-                "signal": final_sig,
-                "regime": regime,
-                "confidence": conf,
-                "backtest": f"{wins}W-{losses}L ({win_rate:.1f}%)",
-            },
-        )
-        st.session_state.pending_queue = st.session_state.pending_queue[:15]
-
-        css = "call" if final_sig == "CALL" else ("put" if final_sig == "PUT" else "wait")
-        label = "▲ CALL" if final_sig == "CALL" else ("▼ PUT" if final_sig == "PUT" else "⏸ WAIT (PROTECTED)")
+        if final_sig == "CALL":
+            label, css = "▲ CALL", "call"
+        elif final_sig == "PUT":
+            label, css = "▼ PUT", "put"
+        else:
+            label, css = "⏸ WAIT (PROTECTED)", "wait"
 
         st.markdown(
             f"""
@@ -345,85 +332,92 @@ if st.button("GENERATE AI ANALYSIS & ADD TO QUEUE", use_container_width=True):
                 <div class="{css}">{label}</div>
                 <hr style="border-color:#1f3b5c;">
                 <b>Market:</b> {market_label} | <b>Expiry:</b> {interval} | <b>Regime:</b> {regime}<br>
-                <b>Next Entry (IST):</b> {next_entry.strftime('%I:%M:%S %p')} | <b>Confidence:</b> {conf}%<br>
-                <b>3-TF:</b> {interval}: {raw_sig} | {htf1}: {b_h1} | {htf2}: {b_h2}<br>
-                <b>Levels:</b> S `{sup_lvl:.5f}` | R `{res_lvl:.5f}` | <b>ADX:</b> {adx:.1f} | <b>RSI:</b> {rsi:.1f}
+                <b>Next Entry (IST):</b> {next_entry.strftime('%I:%M:%S %p')}<br>
+                <b>3-TF Confluence:</b> {interval}: {raw_sig} | {htf1}: {b_h1} | {htf2}: {b_h2}<br>
+                <b>Weighted Score:</b> CALL {call_w:.1f} vs PUT {put_w:.1f}<br>
+                <b>Key Levels:</b> Support `{sup_lvl:.5f}` | Resistance `{res_lvl:.5f}`<br>
+                <b>ADX:</b> {adx:.1f} | <b>RSI:</b> {rsi:.1f}
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+        st.write(f"**Signal Confidence Score:** {conf}%")
         st.progress(conf / 100.0)
 
         if vetoes:
             st.markdown(
-                "<div class='veto-box'><b>Vetoes:</b> " + " | ".join(vetoes) + "</div>",
+                "<div class='veto-box'><b>Vetoes Triggered:</b><br>"
+                + "<br>".join(f"• {v}" for v in vetoes)
+                + "</div>",
                 unsafe_allow_html=True,
             )
 
-        bt_note = " (Low sample warning)" if bt_total < 6 else ""
-        st.info(f"Filtered Backtest (80 bars): **{wins}W - {losses}L** (**{win_rate:.1f}%**){bt_note}")
+        st.info(f"Recent Filtered Backtest (last 80 bars): **{wins}W - {losses}L** (**{win_rate:.1f}%**)")
 
         chart_df = df.tail(60)
         fig = go.Figure(
-            data=[go.Candlestick(x=chart_df.index, open=chart_df["Open"], high=chart_df["High"], low=chart_df["Low"], close=chart_df["Close"])]
+            data=[
+                go.Candlestick(
+                    x=chart_df.index,
+                    open=chart_df["Open"],
+                    high=chart_df["High"],
+                    low=chart_df["Low"],
+                    close=chart_df["Close"],
+                    name="Price",
+                )
+            ]
         )
+        # Auto S/R lines
         fig.add_hline(y=res_lvl, line_dash="dash", line_color="#ff5252", annotation_text="Resistance")
         fig.add_hline(y=sup_lvl, line_dash="dash", line_color="#00e676", annotation_text="Support")
+
+        # Backtest entry arrows inside visible window
         vis_start = chart_df.index[0]
         vcx = [x for x in cx if x >= vis_start]
         vcy = [y for x, y in zip(cx, cy) if x >= vis_start]
         vpx = [x for x in px if x >= vis_start]
         vpy = [y for x, y in zip(px, py) if x >= vis_start]
+
         if vcx:
-            fig.add_trace(go.Scatter(x=vcx, y=vcy, mode="markers", name="CALL", marker=dict(symbol="triangle-up", color="#00e676", size=11)))
+            fig.add_trace(go.Scatter(x=vcx, y=vcy, mode="markers", name="CALL Signal",
+                                     marker=dict(symbol="triangle-up", color="#00e676", size=11)))
         if vpx:
-            fig.add_trace(go.Scatter(x=vpx, y=vpy, mode="markers", name="PUT", marker=dict(symbol="triangle-down", color="#ff5252", size=11)))
-        fig.update_layout(height=360, xaxis_rangeslider_visible=False, template="plotly_dark")
+            fig.add_trace(go.Scatter(x=vpx, y=vpy, mode="markers", name="PUT Signal",
+                                     marker=dict(symbol="triangle-down", color="#ff5252", size=11)))
+
+        fig.update_layout(height=390, xaxis_rangeslider_visible=False, template="plotly_dark", legend=dict(orientation="h"))
         st.plotly_chart(fig, use_container_width=True)
 
-# --- Pending Signals Queue ---
-st.divider()
-st.subheader("Pending Signals Queue (Multi-Market)")
-if not st.session_state.pending_queue:
-    st.caption("Koi pending signal nahi hai. BTC, ETH ya EUR scan karo—yahan list banegi.")
-else:
-    for idx, item in enumerate(list(st.session_state.pending_queue)):
-        c1, c2, c3, c4 = st.columns([4, 1.3, 1.3, 1.2])
-        c1.write(f"**{item['market']}** ({item['tf']}) — `{item['signal']}` | {item['confidence']}% | {item['time_ist']}")
-        if c2.button("WIN", key=f"win_{item['id']}_{idx}", use_container_width=True):
-            save_trade_result(item, "WIN")
-            st.session_state.pending_queue.pop(idx)
-            st.rerun()
-        if c3.button("LOSS", key=f"loss_{item['id']}_{idx}", use_container_width=True):
-            save_trade_result(item, "LOSS")
-            st.session_state.pending_queue.pop(idx)
-            st.rerun()
-        if c4.button("Drop", key=f"drop_{item['id']}_{idx}", use_container_width=True):
-            st.session_state.pending_queue.pop(idx)
-            st.rerun()
+        with st.expander("Core Strategy Breakdown"):
+            for k, v in votes.items():
+                badge = "🟢" if v == "CALL" else ("🔴" if v == "PUT" else "🟡")
+                st.write(f"{badge} **{k}** — `{v}`")
 
-# --- Persistent Daily Accuracy Summary ---
+# --- Paper-Trade Logger ---
 st.divider()
-st.subheader("Daily Persistent Accuracy Log")
-saved_df = load_saved_log()
-if saved_df.empty:
-    st.caption("Abhi tak koi resolved trade save nahi hua hai.")
-else:
-    daily = (
-        saved_df.groupby("date_ist")["result"]
-        .agg(
-            Trades="count",
-            Wins=lambda s: int((s == "WIN").sum()),
-            Losses=lambda s: int((s == "LOSS").sum()),
-        )
-        .reset_index()
-    )
-    daily["Accuracy %"] = (daily["Wins"] / daily["Trades"].replace(0, np.nan) * 100).round(1)
-    st.dataframe(daily.sort_values("date_ist", ascending=False), use_container_width=True)
+st.subheader("Paper-Trade Win/Loss Logger")
+if st.session_state.last_signal:
+    ls = st.session_state.last_signal
+    st.caption(f"Last scanned: {ls['market']} {ls['tf']} | {ls['signal']} @ {ls['time_ist']}")
+    c_win, c_loss, c_clear = st.columns(3)
+    if c_win.button("Save WIN", use_container_width=True):
+        st.session_state.trade_log.append({**ls, "result": "WIN"})
+    if c_loss.button("Save LOSS", use_container_width=True):
+        st.session_state.trade_log.append({**ls, "result": "LOSS"})
+    if c_clear.button("Clear Log", use_container_width=True):
+        st.session_state.trade_log = []
+
+if st.session_state.trade_log:
+    log_df = pd.DataFrame(st.session_state.trade_log)
+    total_t = len(log_df)
+    w_t = int((log_df["result"] == "WIN").sum())
+    st.metric("Session Win Rate", f"{(w_t / total_t * 100):.1f}%", f"{w_t}W / {total_t - w_t}L")
+    st.dataframe(log_df, use_container_width=True)
     st.download_button(
-        "Download Full Daily Accuracy CSV",
-        data=saved_df.to_csv(index=False).encode("utf-8"),
-        file_name="daily_accuracy_log.csv",
+        "Download Paper-Trade CSV",
+        data=log_df.to_csv(index=False).encode("utf-8"),
+        file_name="paper_trades.csv",
         mime="text/csv",
         use_container_width=True,
     )
