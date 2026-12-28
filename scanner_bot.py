@@ -9,7 +9,7 @@ import yfinance as yf
 
 # ====== TELEGRAM CONFIG ======
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9031323080:AAFDduzp_oxxQRpzJkfulDc2aeEqlEXR8zg")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8920067185")
 
 # ====== SCANNER CONFIG ======
 SCAN_INTERVAL_SEC = 60          # Har 60 sec mein scan
