@@ -142,10 +142,26 @@ def generate_signal(pair: str, tf: str, df: pd.DataFrame) -> Optional[Dict[str, 
     call_pts += 10 if rsi >= 50 else 0
     put_pts += 10 if rsi < 50 else 0
 
-    if call_pts >= put_pts:
-        bias, score = "CALL", min(call_pts, 99)
+    diff = abs(call_pts - put_pts)
+    if call_pts > put_pts:
+        raw_bias, score = "CALL", min(call_pts, 99)
+    elif put_pts > call_pts:
+        raw_bias, score = "PUT", min(put_pts, 99)
     else:
-        bias, score = "PUT", min(put_pts, 99)
+        raw_bias, score = "WAIT", 50
+
+    if diff < 10 or score < 65:
+        bias = "WAIT"
+        reason = "Mixed / weak setup — entry avoid karo"
+    elif raw_bias == "PUT" and rsi < 24:
+        bias = "WAIT"
+        reason = "Extreme oversold (RSI < 24) — bounce ka wait karo"
+    elif raw_bias == "CALL" and rsi > 76:
+        bias = "WAIT"
+        reason = "Extreme overbought (RSI > 76) — pullback ka wait karo"
+    else:
+        bias = raw_bias
+        reason = f"Clear {bias} setup ({score}%)"
 
     clock = compute_next_entry(key)
     return {
@@ -157,6 +173,7 @@ def generate_signal(pair: str, tf: str, df: pd.DataFrame) -> Optional[Dict[str, 
         "price": round(price, 5),
         "rsi": round(rsi, 2),
         "entry_ist": clock["ist"],
+        "reason": reason,
         "status": "PENDING",
     }
 
@@ -175,117 +192,161 @@ def load_market_data(ticker: str, tf: str) -> pd.DataFrame:
     return prepare_df(raw)
 
 
-st.set_page_config(page_title="Analyzer v3 — Manual", layout="wide")
-st.title("Analyzer v3 — Manual Dashboard")
-st.caption("Single-file v3 | 1m / 5m / 15m | Telegram Off | Session ke end mein CSV download karo.")
+st.set_page_config(page_title="v3 Desk", layout="wide")
 
-col_a, col_b, col_c = st.columns([2, 1, 1])
-with col_a:
-    pair = st.selectbox("Pair", list(PAIRS.keys()))
-with col_b:
-    tf = st.selectbox("Timeframe", ["5m", "1m", "15m"])
-with col_c:
+st.markdown(
+    """
+    <style>
+    .desk-banner {
+        padding: 14px 18px;
+        border-radius: 10px;
+        margin-bottom: 12px;
+        font-weight: 600;
+        border: 1px solid rgba(255,255,255,0.12);
+    }
+    .banner-call { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .banner-put  { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+    .banner-wait { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# Top compact control bar
+hdr1, hdr2, hdr3, hdr4 = st.columns([2.2, 1.2, 1.4, 1.2])
+with hdr1:
+    st.markdown("### v3 Manual Desk")
+with hdr2:
+    pair = st.selectbox("Pair", list(PAIRS.keys()), label_visibility="collapsed")
+with hdr3:
+    tf = st.selectbox("Timeframe", ["5m", "1m", "15m"], label_visibility="collapsed")
+with hdr4:
     if st.button("Refresh", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
 df = load_market_data(PAIRS[pair], tf)
 entry_clock = compute_next_entry(tf)
-
-if not df.empty:
-    sig = generate_signal(pair, tf, df)
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Bias", f"{sig['bias']} ({sig['score']}%)")
-    m2.metric("Next Entry (IST)", entry_clock["ist"])
-    m3.metric("Next Entry (UTC)", entry_clock["utc"])
-    m4.metric("RSI (14)", f"{sig['rsi']}")
-
-    fig = go.Figure()
-    fig.add_trace(
-        go.Candlestick(
-            x=df.index,
-            open=df["Open"],
-            high=df["High"],
-            low=df["Low"],
-            close=df["Close"],
-            name=pair,
-        )
-    )
-    fig.add_trace(go.Scatter(x=df.index, y=df["EMA9"], name="EMA 9"))
-    fig.add_trace(go.Scatter(x=df.index, y=df["EMA21"], name="EMA 21"))
-    fig.update_layout(
-        height=360,
-        margin=dict(l=10, r=10, t=20, b=10),
-        xaxis_rangeslider_visible=False,
-    )
-    st.plotly_chart(fig, use_container_width=True)
-
-    if st.button("ADD TO V3 QUEUE", type="primary", use_container_width=True):
-        q_df = load_csv_safe(QUEUE_PATH, QUEUE_COLS)
-        q_df = pd.concat([q_df, pd.DataFrame([sig])], ignore_index=True)
-        save_csv_atomic(q_df, QUEUE_PATH)
-        st.success(f"Queued {pair} {sig['bias']} for {entry_clock['ist']}")
-else:
-    st.warning("Market data nahi mila — Refresh try karo.")
-
-st.divider()
-st.subheader("Pending Queue")
 queue_df = load_csv_safe(QUEUE_PATH, QUEUE_COLS)
+logs_df = load_csv_safe(LOGS_PATH, LOG_COLS)
 
-if queue_df.empty:
-    st.info("Queue khali hai.")
-else:
-    st.dataframe(queue_df, use_container_width=True)
-    row_idx = st.selectbox("Select Trade", options=list(queue_df.index))
-    b1, b2, b3 = st.columns(3)
+tab_chart, tab_queue, tab_logs = st.tabs(
+    [
+        f"Chart & Signal ({pair})",
+        f"Queue ({len(queue_df)})",
+        f"Logs ({len(logs_df)})",
+    ]
+)
 
-    def settle(outcome: str) -> None:
-        row = queue_df.loc[row_idx]
-        logs_df = load_csv_safe(LOGS_PATH, LOG_COLS)
-        rec = {
-            "settled_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            "pair": row["pair"],
-            "tf": row["tf"],
-            "bias": row["bias"],
-            "score": row["score"],
-            "price": row["price"],
-            "result": outcome,
-        }
-        logs_df = pd.concat([logs_df, pd.DataFrame([rec])], ignore_index=True)
-        save_csv_atomic(logs_df, LOGS_PATH)
-        save_csv_atomic(queue_df.drop(index=row_idx).reset_index(drop=True), QUEUE_PATH)
-        st.rerun()
+with tab_chart:
+    if not df.empty:
+        sig = generate_signal(pair, tf, df)
+        bias = str(sig["bias"])
+        banner_cls = (
+            "banner-call" if bias == "CALL" else "banner-put" if bias == "PUT" else "banner-wait"
+        )
+        st.markdown(
+            f'<div class="desk-banner {banner_cls}">'
+            f'{bias} ({sig["score"]}%) &nbsp;|&nbsp; Enter: {entry_clock["ist"]} ({entry_clock["utc"]})'
+            f' &nbsp;|&nbsp; {sig["reason"]}</div>',
+            unsafe_allow_html=True,
+        )
 
-    with b1:
-        if st.button("WIN", use_container_width=True):
-            settle("WIN")
-    with b2:
-        if st.button("LOSS", use_container_width=True):
-            settle("LOSS")
-    with b3:
-        if st.button("DROP", use_container_width=True):
+        left_col, right_col = st.columns([3.4, 1.1])
+        with left_col:
+            fig = go.Figure()
+            fig.add_trace(
+                go.Candlestick(
+                    x=df.index,
+                    open=df["Open"],
+                    high=df["High"],
+                    low=df["Low"],
+                    close=df["Close"],
+                    name=pair,
+                )
+            )
+            fig.add_trace(go.Scatter(x=df.index, y=df["EMA9"], name="EMA 9"))
+            fig.add_trace(go.Scatter(x=df.index, y=df["EMA21"], name="EMA 21"))
+            fig.update_layout(
+                height=390,
+                margin=dict(l=8, r=8, t=16, b=8),
+                xaxis_rangeslider_visible=False,
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+        with right_col:
+            st.metric("Price", f"{sig['price']}")
+            st.metric("RSI (14)", f"{sig['rsi']}")
+            st.metric("EMA Trend", "BULL" if df.iloc[-1]["EMA9"] >= df.iloc[-1]["EMA21"] else "BEAR")
+            st.caption(f"Expiry: {TIMEFRAMES[tf]['label']}")
+            if st.button("Queue Signal", type="primary", use_container_width=True):
+                row = {k: sig[k] for k in QUEUE_COLS}
+                updated_q = pd.concat([queue_df, pd.DataFrame([row])], ignore_index=True)
+                save_csv_atomic(updated_q, QUEUE_PATH)
+                st.success("Queued")
+                st.rerun()
+
+        fig_rsi = go.Figure()
+        fig_rsi.add_trace(go.Scatter(x=df.index, y=df["RSI14"], name="RSI 14"))
+        fig_rsi.add_hline(y=76, line_dash="dash")
+        fig_rsi.add_hline(y=24, line_dash="dash")
+        fig_rsi.update_layout(height=150, margin=dict(l=8, r=8, t=12, b=8))
+        st.plotly_chart(fig_rsi, use_container_width=True)
+    else:
+        st.warning("Market data nahi mila — Refresh dabao.")
+
+with tab_queue:
+    if queue_df.empty:
+        st.info("Pending queue khali hai.")
+    else:
+        st.dataframe(queue_df, use_container_width=True, hide_index=False)
+        row_idx = st.selectbox("Trade Row", options=list(queue_df.index))
+        b1, b2, b3 = st.columns(3)
+
+        def settle(outcome: str) -> None:
+            row = queue_df.loc[row_idx]
+            rec = {
+                "settled_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                "pair": row["pair"],
+                "tf": row["tf"],
+                "bias": row["bias"],
+                "score": row["score"],
+                "price": row["price"],
+                "result": outcome,
+            }
+            updated_logs = pd.concat([logs_df, pd.DataFrame([rec])], ignore_index=True)
+            save_csv_atomic(updated_logs, LOGS_PATH)
             save_csv_atomic(queue_df.drop(index=row_idx).reset_index(drop=True), QUEUE_PATH)
             st.rerun()
 
-st.divider()
-st.subheader("Trade Logs")
-logs_df = load_csv_safe(LOGS_PATH, LOG_COLS)
+        with b1:
+            if st.button("WIN", use_container_width=True):
+                settle("WIN")
+        with b2:
+            if st.button("LOSS", use_container_width=True):
+                settle("LOSS")
+        with b3:
+            if st.button("DROP", use_container_width=True):
+                save_csv_atomic(queue_df.drop(index=row_idx).reset_index(drop=True), QUEUE_PATH)
+                st.rerun()
 
-if not logs_df.empty:
-    wins = int((logs_df["result"] == "WIN").sum())
-    losses = int((logs_df["result"] == "LOSS").sum())
-    total = wins + losses
-    wr = (wins / total * 100.0) if total else 0.0
-    k1, k2, k3 = st.columns(3)
-    k1.metric("Wins", wins)
-    k2.metric("Losses", losses)
-    k3.metric("Win Rate", f"{wr:.1f}%")
-    st.dataframe(logs_df, use_container_width=True)
-    st.download_button(
-        "Download v3 CSV Backup",
-        data=logs_df.to_csv(index=False).encode("utf-8"),
-        file_name="v3_trade_logs.csv",
-        mime="text/csv",
-    )
-else:
-    st.info("Abhi koi trade settle nahi hua.")
+with tab_logs:
+    if logs_df.empty:
+        st.info("Abhi koi settled trade nahi hai.")
+    else:
+        wins = int((logs_df["result"] == "WIN").sum())
+        losses = int((logs_df["result"] == "LOSS").sum())
+        total = wins + losses
+        wr = (wins / total * 100.0) if total else 0.0
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Wins", wins)
+        m2.metric("Losses", losses)
+        m3.metric("Win Rate", f"{wr:.1f}%")
+        st.dataframe(logs_df, use_container_width=True)
+        st.download_button(
+            "Download v3 CSV Backup",
+            data=logs_df.to_csv(index=False).encode("utf-8"),
+            file_name="v3_trade_logs.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
