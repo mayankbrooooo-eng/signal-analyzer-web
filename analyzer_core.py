@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-PAIRS: Dict[str, str] = {
+V3_PAIRS: Dict[str, str] = {
     "BTC/USD": "BTC-USD",
     "ETH/USD": "ETH-USD",
     "EUR/USD": "EURUSD=X",
@@ -14,18 +14,18 @@ PAIRS: Dict[str, str] = {
     "USD/JPY": "USDJPY=X",
 }
 
-TIMEFRAMES: Dict[str, Dict[str, object]] = {
-    "1m": {"period": "5d", "minutes": 1, "expiry": "1 candle (1m)"},
-    "5m": {"period": "5d", "minutes": 5, "expiry": "1 candle (5m)"},
-    "15m": {"period": "10d", "minutes": 15, "expiry": "1 candle (15m)"},
+V3_TIMEFRAMES: Dict[str, Dict[str, object]] = {
+    "1m": {"period": "5d", "minutes": 1, "label": "1 Candle (1m)"},
+    "5m": {"period": "5d", "minutes": 5, "label": "1 Candle (5m)"},
+    "15m": {"period": "10d", "minutes": 15, "label": "1 Candle (15m)"},
 }
 
-PENDING_COLS: List[str] = [
-    "timestamp_utc",
+QUEUE_COLS: List[str] = [
+    "time_utc",
     "pair",
-    "timeframe",
-    "direction",
-    "confidence",
+    "tf",
+    "bias",
+    "score",
     "price",
     "rsi",
     "entry_ist",
@@ -35,21 +35,21 @@ PENDING_COLS: List[str] = [
 LOG_COLS: List[str] = [
     "settled_utc",
     "pair",
-    "timeframe",
-    "direction",
-    "confidence",
+    "tf",
+    "bias",
+    "score",
     "price",
     "result",
 ]
 
 
-def atomic_write_csv(df: pd.DataFrame, path: str) -> None:
+def save_csv_atomic(df: pd.DataFrame, path: str) -> None:
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=folder, prefix=".tmp_")
+    fd, tmp_path = tempfile.mkstemp(dir=folder, prefix=".v3_tmp_")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(df.to_csv(index=False))
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(df.to_csv(index=False))
         os.replace(tmp_path, path)
     finally:
         if os.path.exists(tmp_path):
@@ -59,42 +59,41 @@ def atomic_write_csv(df: pd.DataFrame, path: str) -> None:
                 pass
 
 
-def load_csv(path: str, cols: List[str]) -> pd.DataFrame:
+def load_csv_safe(path: str, cols: List[str]) -> pd.DataFrame:
     if not os.path.exists(path):
         return pd.DataFrame(columns=cols)
     try:
         df = pd.read_csv(path)
-        for c in cols:
-            if c not in df.columns:
-                df[c] = None
+        for col in cols:
+            if col not in df.columns:
+                df[col] = None
         return df[cols].copy()
     except Exception:
         return pd.DataFrame(columns=cols)
 
 
-def next_entry_times(timeframe: str) -> Dict[str, str]:
-    tf_key = timeframe if timeframe in TIMEFRAMES else "5m"
-    mins = int(TIMEFRAMES[tf_key]["minutes"])
+def compute_next_entry(tf: str) -> Dict[str, str]:
+    key = tf if tf in V3_TIMEFRAMES else "5m"
+    step = int(V3_TIMEFRAMES[key]["minutes"])
     now_utc = datetime.now(timezone.utc)
     floored = now_utc.replace(second=0, microsecond=0)
-    rem = floored.minute % mins
-    base = floored - timedelta(minutes=rem)
-    next_utc = base + timedelta(minutes=mins)
-    next_ist = next_utc + timedelta(hours=5, minutes=30)
+    base = floored - timedelta(minutes=floored.minute % step)
+    nxt_utc = base + timedelta(minutes=step)
+    nxt_ist = nxt_utc + timedelta(hours=5, minutes=30)
     return {
-        "utc": next_utc.strftime("%H:%M UTC"),
-        "ist": next_ist.strftime("%I:%M %p IST"),
+        "utc": nxt_utc.strftime("%H:%M UTC"),
+        "ist": nxt_ist.strftime("%I:%M %p IST"),
     }
 
 
-def enrich_df(df: pd.DataFrame) -> pd.DataFrame:
+def prepare_v3_df(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    needed = {"Open", "High", "Low", "Close"}
-    if not needed.issubset(set(df.columns)):
+    required = {"Open", "High", "Low", "Close"}
+    if not required.issubset(set(df.columns)):
         return pd.DataFrame()
 
     out = df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
@@ -111,71 +110,55 @@ def enrich_df(df: pd.DataFrame) -> pd.DataFrame:
     rs = gain / loss.replace(0, np.nan)
     out["RSI14"] = 100.0 - (100.0 / (1.0 + rs))
 
-    return out.tail(120)
+    return out.tail(100)
 
 
-def analyze_signal(pair: str, timeframe: str, df: pd.DataFrame) -> Optional[Dict[str, object]]:
+def generate_v3_signal(pair: str, tf: str, df: pd.DataFrame) -> Optional[Dict[str, object]]:
     if df is None or df.empty:
         return None
 
-    tf_key = timeframe if timeframe in TIMEFRAMES else "5m"
+    tf_key = tf if tf in V3_TIMEFRAMES else "5m"
     last = df.iloc[-1]
     prev = df.iloc[-2] if len(df) > 1 else last
 
     price = float(last["Close"])
+    prev_close = float(prev["Close"])
     ema9 = float(last["EMA9"])
     ema21 = float(last["EMA21"])
     rsi = float(last["RSI14"]) if not np.isnan(last["RSI14"]) else 50.0
 
-    call_score = 50
-    put_score = 50
+    call_pts = 50
+    put_pts = 50
 
-    if ema9 > ema21:
-        call_score += 22
+    if ema9 >= ema21:
+        call_pts += 20
     else:
-        put_score += 22
+        put_pts += 20
 
-    if price >= ema9:
-        call_score += 12
+    if price >= prev_close:
+        call_pts += 15
     else:
-        put_score += 12
+        put_pts += 15
 
-    if float(last["Close"]) >= float(prev["Close"]):
-        call_score += 8
+    if rsi >= 50:
+        call_pts += 10
     else:
-        put_score += 8
+        put_pts += 10
 
-    if 50 <= rsi <= 72:
-        call_score += 10
-    elif 28 <= rsi <= 50:
-        put_score += 10
-
-    if call_score >= put_score:
-        direction, conf = "CALL", min(call_score, 99)
+    if call_pts >= put_pts:
+        bias, score = "CALL", min(call_pts, 99)
     else:
-        direction, conf = "PUT", min(put_score, 99)
+        bias, score = "PUT", min(put_pts, 99)
 
-    if direction == "PUT" and rsi < 26:
-        caution = "Oversold bounce risk (RSI < 26)"
-    elif direction == "CALL" and rsi > 74:
-        caution = "Overbought pullback risk (RSI > 74)"
-    else:
-        caution = "Normal momentum"
-
-    times = next_entry_times(tf_key)
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-
+    clock = compute_next_entry(tf_key)
     return {
-        "timestamp_utc": now_utc,
+        "time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         "pair": pair,
-        "timeframe": tf_key,
-        "direction": direction,
-        "confidence": int(conf),
+        "tf": tf_key,
+        "bias": bias,
+        "score": int(score),
         "price": round(price, 5),
         "rsi": round(rsi, 2),
-        "entry_utc": times["utc"],
-        "entry_ist": times["ist"],
-        "expiry": TIMEFRAMES[tf_key]["expiry"],
-        "caution": caution,
+        "entry_ist": clock["ist"],
         "status": "PENDING",
     }
