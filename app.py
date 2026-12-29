@@ -7,63 +7,59 @@ import yfinance as yf
 
 from analyzer_core import (
     LOG_COLS,
-    PAIRS,
-    PENDING_COLS,
-    TIMEFRAMES,
-    analyze_signal,
-    atomic_write_csv,
-    enrich_df,
-    load_csv,
-    next_entry_times,
+    QUEUE_COLS,
+    V3_PAIRS,
+    V3_TIMEFRAMES,
+    compute_next_entry,
+    generate_v3_signal,
+    load_csv_safe,
+    prepare_v3_df,
+    save_csv_atomic,
 )
 
-st.set_page_config(page_title="Simple Analyzer v4", layout="wide")
+st.set_page_config(page_title="Analyzer v3 — Manual", layout="wide")
 
-PENDING_FILE = "pending_queue.csv"
-LOGS_FILE = "trade_logs_daily.csv"
+QUEUE_PATH = "v3_pending_queue.csv"
+LOGS_PATH = "v3_trade_logs.csv"
 
 
 @st.cache_data(ttl=60)
-def fetch_candles(ticker: str, timeframe: str) -> pd.DataFrame:
-    period = str(TIMEFRAMES[timeframe]["period"])
+def load_market_data(ticker: str, tf: str) -> pd.DataFrame:
+    period = str(V3_TIMEFRAMES[tf]["period"])
     raw = yf.download(
         ticker,
         period=period,
-        interval=timeframe,
+        interval=tf,
         progress=False,
         auto_adjust=True,
         threads=False,
     )
-    return enrich_df(raw)
+    return prepare_v3_df(raw)
 
 
-st.title("Simple Analyzer v4 — Manual")
-st.caption("No ALL market filter | Timeframes: 1m, 5m, 15m | Backup CSV daily.")
+st.title("Analyzer v3 — Manual Dashboard")
+st.caption("Standalone v3 | 1m / 5m / 15m | Session ke end mein CSV backup download karo.")
 
-c1, c2, c3 = st.columns([2, 1, 1])
-with c1:
-    pair = st.selectbox("Select Pair", list(PAIRS.keys()))
-with c2:
-    timeframe = st.selectbox("Timeframe", ["5m", "1m", "15m"])
-with c3:
+col_a, col_b, col_c = st.columns([2, 1, 1])
+with col_a:
+    pair = st.selectbox("Pair", list(V3_PAIRS.keys()))
+with col_b:
+    tf = st.selectbox("Timeframe", ["5m", "1m", "15m"])
+with col_c:
     if st.button("Refresh", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
-df = fetch_candles(PAIRS[pair], timeframe)
-entry_clock = next_entry_times(timeframe)
+df = load_market_data(V3_PAIRS[pair], tf)
+entry_clock = compute_next_entry(tf)
 
 if not df.empty:
-    sig = analyze_signal(pair, timeframe, df)
-    last = df.iloc[-1]
-
+    sig = generate_v3_signal(pair, tf, df)
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Signal", f"{sig['direction']} ({sig['confidence']}%)")
-    m2.metric("Enter At (IST)", entry_clock["ist"])
-    m3.metric("Enter At (UTC)", entry_clock["utc"])
-    m4.metric("RSI (14)", f"{float(last['RSI14']):.2f}")
-
-    st.info(f"Expiry Rule: **{sig['expiry']}**  |  Note: **{sig['caution']}**")
+    m1.metric("Bias", f"{sig['bias']} ({sig['score']}%)")
+    m2.metric("Next Entry (IST)", entry_clock["ist"])
+    m3.metric("Next Entry (UTC)", entry_clock["utc"])
+    m4.metric("RSI (14)", f"{sig['rsi']}")
 
     fig = go.Figure()
     fig.add_trace(
@@ -78,44 +74,43 @@ if not df.empty:
     )
     fig.add_trace(go.Scatter(x=df.index, y=df["EMA9"], name="EMA 9"))
     fig.add_trace(go.Scatter(x=df.index, y=df["EMA21"], name="EMA 21"))
-    fig.update_layout(height=380, margin=dict(l=10, r=10, t=20, b=10), xaxis_rangeslider_visible=False)
+    fig.update_layout(height=360, margin=dict(l=10, r=10, t=20, b=10), xaxis_rangeslider_visible=False)
     st.plotly_chart(fig, use_container_width=True)
 
-    if st.button("QUEUE THIS SIGNAL", type="primary", use_container_width=True):
-        q_df = load_csv(PENDING_FILE, PENDING_COLS)
-        row = {k: sig[k] for k in PENDING_COLS}
-        q_df = pd.concat([q_df, pd.DataFrame([row])], ignore_index=True)
-        atomic_write_csv(q_df, PENDING_FILE)
-        st.success(f"Queued {pair} {sig['direction']} for {entry_clock['ist']}")
+    if st.button("ADD TO V3 QUEUE", type="primary", use_container_width=True):
+        q_df = load_csv_safe(QUEUE_PATH, QUEUE_COLS)
+        q_df = pd.concat([q_df, pd.DataFrame([sig])], ignore_index=True)
+        save_csv_atomic(q_df, QUEUE_PATH)
+        st.success(f"Queued {pair} {sig['bias']} for {entry_clock['ist']}")
 else:
-    st.warning("Data load nahi hua — Refresh dabao (1m data kabhi kabhi delay hota hai).")
+    st.warning("Market data nahi mila — Refresh try karo.")
 
 st.divider()
 st.subheader("Pending Queue")
-pending_df = load_csv(PENDING_FILE, PENDING_COLS)
+queue_df = load_csv_safe(QUEUE_PATH, QUEUE_COLS)
 
-if pending_df.empty:
-    st.info("Koi pending trade nahi hai.")
+if queue_df.empty:
+    st.info("Queue khali hai.")
 else:
-    st.dataframe(pending_df, use_container_width=True)
-    idx = st.selectbox("Select Row", options=list(pending_df.index))
+    st.dataframe(queue_df, use_container_width=True)
+    row_idx = st.selectbox("Select Trade", options=list(queue_df.index))
     b1, b2, b3 = st.columns(3)
 
     def settle(outcome: str):
-        r = pending_df.loc[idx]
-        logs_df = load_csv(LOGS_FILE, LOG_COLS)
-        new_log = {
+        row = queue_df.loc[row_idx]
+        logs_df = load_csv_safe(LOGS_PATH, LOG_COLS)
+        rec = {
             "settled_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            "pair": r["pair"],
-            "timeframe": r["timeframe"],
-            "direction": r["direction"],
-            "confidence": r["confidence"],
-            "price": r["price"],
+            "pair": row["pair"],
+            "tf": row["tf"],
+            "bias": row["bias"],
+            "score": row["score"],
+            "price": row["price"],
             "result": outcome,
         }
-        logs_df = pd.concat([logs_df, pd.DataFrame([new_log])], ignore_index=True)
-        atomic_write_csv(logs_df, LOGS_FILE)
-        atomic_write_csv(pending_df.drop(index=idx).reset_index(drop=True), PENDING_FILE)
+        logs_df = pd.concat([logs_df, pd.DataFrame([rec])], ignore_index=True)
+        save_csv_atomic(logs_df, LOGS_PATH)
+        save_csv_atomic(queue_df.drop(index=row_idx).reset_index(drop=True), QUEUE_PATH)
         st.rerun()
 
     with b1:
@@ -126,44 +121,12 @@ else:
             settle("LOSS")
     with b3:
         if st.button("DROP", use_container_width=True):
-            atomic_write_csv(pending_df.drop(index=idx).reset_index(drop=True), PENDING_FILE)
+            save_csv_atomic(queue_df.drop(index=row_idx).reset_index(drop=True), QUEUE_PATH)
             st.rerun()
 
 st.divider()
-st.subheader("Daily Trade Logs")
-logs_df = load_csv(LOGS_FILE, LOG_COLS)
-
-u1, u2 = st.columns([1, 1])
-with u1:
-    if not logs_df.empty and st.button("Undo Last", use_container_width=True):
-        last_log = logs_df.iloc[-1]
-        t_now = next_entry_times(str(last_log.get("timeframe") or "5m"))
-        restored = {
-            "timestamp_utc": last_log["settled_utc"],
-            "pair": last_log["pair"],
-            "timeframe": last_log["timeframe"],
-            "direction": last_log["direction"],
-            "confidence": last_log["confidence"],
-            "price": last_log["price"],
-            "rsi": None,
-            "entry_ist": t_now["ist"],
-            "status": "PENDING",
-        }
-        q_df = load_csv(PENDING_FILE, PENDING_COLS)
-        q_df = pd.concat([q_df, pd.DataFrame([restored])], ignore_index=True)
-        atomic_write_csv(q_df, PENDING_FILE)
-        atomic_write_csv(logs_df.iloc[:-1].reset_index(drop=True), LOGS_FILE)
-        st.rerun()
-
-with u2:
-    if not logs_df.empty:
-        st.download_button(
-            "Download Daily CSV",
-            data=logs_df.to_csv(index=False).encode("utf-8"),
-            file_name="trade_logs_daily.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
+st.subheader("Trade Logs")
+logs_df = load_csv_safe(LOGS_PATH, LOG_COLS)
 
 if not logs_df.empty:
     wins = int((logs_df["result"] == "WIN").sum())
@@ -175,3 +138,12 @@ if not logs_df.empty:
     k2.metric("Losses", losses)
     k3.metric("Win Rate", f"{wr:.1f}%")
     st.dataframe(logs_df, use_container_width=True)
+    st.download_button(
+        "Download v3 CSV Backup",
+        data=logs_df.to_csv(index=False).encode("utf-8"),
+        file_name="v3_trade_logs.csv",
+        mime="text/csv",
+    )
+else:
+    st.info("Abhi koi trade settle nahi hua.")
+
