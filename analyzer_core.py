@@ -73,7 +73,8 @@ def load_csv(path: str, cols: List[str]) -> pd.DataFrame:
 
 
 def next_entry_times(timeframe: str) -> Dict[str, str]:
-    mins = int(TIMEFRAMES[timeframe]["minutes"])
+    tf_key = timeframe if timeframe in TIMEFRAMES else "5m"
+    mins = int(TIMEFRAMES[tf_key]["minutes"])
     now_utc = datetime.now(timezone.utc)
     floored = now_utc.replace(second=0, microsecond=0)
     rem = floored.minute % mins
@@ -117,6 +118,7 @@ def analyze_signal(pair: str, timeframe: str, df: pd.DataFrame) -> Optional[Dict
     if df is None or df.empty:
         return None
 
+    tf_key = timeframe if timeframe in TIMEFRAMES else "5m"
     last = df.iloc[-1]
     prev = df.iloc[-2] if len(df) > 1 else last
 
@@ -160,20 +162,20 @@ def analyze_signal(pair: str, timeframe: str, df: pd.DataFrame) -> Optional[Dict
     else:
         caution = "Normal momentum"
 
-    times = next_entry_times(timeframe)
+    times = next_entry_times(tf_key)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
     return {
         "timestamp_utc": now_utc,
         "pair": pair,
-        "timeframe": timeframe,
+        "timeframe": tf_key,
         "direction": direction,
         "confidence": int(conf),
         "price": round(price, 5),
         "rsi": round(rsi, 2),
         "entry_utc": times["utc"],
         "entry_ist": times["ist"],
-        "expiry": TIMEFRAMES[timeframe]["expiry"],
+        "expiry": TIMEFRAMES[tf_key]["expiry"],
         "caution": caution,
         "status": "PENDING",
     }
