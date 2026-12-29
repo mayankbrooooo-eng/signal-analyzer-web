@@ -18,9 +18,9 @@ PAIRS: Dict[str, str] = {
 }
 
 TIMEFRAMES: Dict[str, Dict[str, object]] = {
-    "1m": {"period": "5d", "minutes": 1, "label": "1 Candle (1m)"},
-    "5m": {"period": "5d", "minutes": 5, "label": "1 Candle (5m)"},
-    "15m": {"period": "10d", "minutes": 15, "label": "1 Candle (15m)"},
+    "5m": {"period": "5d", "minutes": 5, "expiry": "1 candle (5m)"},
+    "1m": {"period": "5d", "minutes": 1, "expiry": "1 candle (1m)"},
+    "15m": {"period": "10d", "minutes": 15, "expiry": "1 candle (15m)"},
 }
 
 QUEUE_COLS: List[str] = [
@@ -45,14 +45,14 @@ LOG_COLS: List[str] = [
     "result",
 ]
 
-QUEUE_PATH = "v3_pending_queue.csv"
-LOGS_PATH = "v3_trade_logs.csv"
+QUEUE_PATH = "v2_pending_queue.csv"
+LOGS_PATH = "v2_trade_logs.csv"
 
 
 def save_csv_atomic(df: pd.DataFrame, path: str) -> None:
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=folder, prefix=".v3_tmp_")
+    fd, tmp_path = tempfile.mkstemp(dir=folder, prefix=".v2_tmp_")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(df.to_csv(index=False))
@@ -78,7 +78,7 @@ def load_csv_safe(path: str, cols: List[str]) -> pd.DataFrame:
         return pd.DataFrame(columns=cols)
 
 
-def compute_next_entry(tf: str) -> Dict[str, str]:
+def next_entry_clock(tf: str) -> Dict[str, str]:
     key = tf if tf in TIMEFRAMES else "5m"
     step = int(TIMEFRAMES[key]["minutes"])
     now_utc = datetime.now(timezone.utc)
@@ -92,7 +92,7 @@ def compute_next_entry(tf: str) -> Dict[str, str]:
     }
 
 
-def prepare_df(df: pd.DataFrame) -> pd.DataFrame:
+def prepare_data(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
@@ -103,22 +103,42 @@ def prepare_df(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
 
     out = df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
-    if len(out) < 25:
+    if len(out) < 55:
         return pd.DataFrame()
 
     close = out["Close"].astype(float)
+    high = out["High"].astype(float)
+    low = out["Low"].astype(float)
+
     out["EMA9"] = close.ewm(span=9, adjust=False).mean()
     out["EMA21"] = close.ewm(span=21, adjust=False).mean()
+    out["EMA50"] = close.ewm(span=50, adjust=False).mean()
 
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = gain / loss.replace(0, np.nan)
     out["RSI14"] = 100.0 - (100.0 / (1.0 + rs))
-    return out.tail(100)
+
+    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    signal = macd.ewm(span=9, adjust=False).mean()
+    out["MACD_HIST"] = macd - signal
+
+    tr = pd.concat(
+        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+        axis=1,
+    ).max(axis=1)
+    out["ATR_PCT"] = (tr.rolling(14).mean() / close.replace(0, np.nan)) * 100.0
+
+    return out.tail(120)
 
 
-def generate_signal(pair: str, tf: str, df: pd.DataFrame) -> Optional[Dict[str, object]]:
+def generate_filtered_trade(
+    pair: str,
+    tf: str,
+    df: pd.DataFrame,
+    min_score: int = 72,
+) -> Optional[Dict[str, object]]:
     if df is None or df.empty:
         return None
 
@@ -126,23 +146,50 @@ def generate_signal(pair: str, tf: str, df: pd.DataFrame) -> Optional[Dict[str, 
     last = df.iloc[-1]
     prev = df.iloc[-2] if len(df) > 1 else last
 
-    price = float(last["Close"])
+    close_p = float(last["Close"])
+    open_p = float(last["Open"])
     prev_close = float(prev["Close"])
     ema9 = float(last["EMA9"])
     ema21 = float(last["EMA21"])
+    ema50 = float(last["EMA50"])
     rsi = float(last["RSI14"]) if not np.isnan(last["RSI14"]) else 50.0
+    hist = float(last["MACD_HIST"]) if not np.isnan(last["MACD_HIST"]) else 0.0
+    prev_hist = float(prev["MACD_HIST"]) if not np.isnan(prev["MACD_HIST"]) else 0.0
+    atr_pct = float(last["ATR_PCT"]) if not np.isnan(last["ATR_PCT"]) else 0.0
 
-    call_pts = 50
-    put_pts = 50
+    call_pts = 35
+    put_pts = 35
 
-    call_pts += 20 if ema9 >= ema21 else 0
-    put_pts += 20 if ema9 < ema21 else 0
-    call_pts += 15 if price >= prev_close else 0
-    put_pts += 15 if price < prev_close else 0
-    call_pts += 10 if rsi >= 50 else 0
-    put_pts += 10 if rsi < 50 else 0
+    # Trend alignment (EMA 9 / 21 / 50)
+    if ema9 > ema21 > ema50:
+        call_pts += 25
+    elif ema9 > ema21:
+        call_pts += 12
 
-    diff = abs(call_pts - put_pts)
+    if ema9 < ema21 < ema50:
+        put_pts += 25
+    elif ema9 < ema21:
+        put_pts += 12
+
+    # Momentum (MACD histogram slope)
+    if hist > 0 and hist >= prev_hist:
+        call_pts += 16
+    if hist < 0 and hist <= prev_hist:
+        put_pts += 16
+
+    # RSI zones
+    if 52 <= rsi <= 72:
+        call_pts += 14
+    if 28 <= rsi <= 48:
+        put_pts += 14
+
+    # Candle confirmation
+    if close_p > open_p and close_p >= prev_close:
+        call_pts += 10
+    if close_p < open_p and close_p <= prev_close:
+        put_pts += 10
+
+    spread = abs(call_pts - put_pts)
     if call_pts > put_pts:
         raw_bias, score = "CALL", min(call_pts, 99)
     elif put_pts > call_pts:
@@ -150,36 +197,36 @@ def generate_signal(pair: str, tf: str, df: pd.DataFrame) -> Optional[Dict[str, 
     else:
         raw_bias, score = "WAIT", 50
 
-    if diff < 10 or score < 65:
-        bias = "WAIT"
-        reason = "Mixed / weak setup — entry avoid karo"
-    elif raw_bias == "PUT" and rsi < 24:
-        bias = "WAIT"
-        reason = "Extreme oversold (RSI < 24) — bounce ka wait karo"
-    elif raw_bias == "CALL" and rsi > 76:
-        bias = "WAIT"
-        reason = "Extreme overbought (RSI > 76) — pullback ka wait karo"
+    # Strict accuracy filters -> WAIT
+    if atr_pct < 0.015:
+        bias, reason = "WAIT", "Low volatility / flat market"
+    elif spread < 14 or score < min_score:
+        bias, reason = "WAIT", f"Filter not met (score {score} < {min_score})"
+    elif raw_bias == "PUT" and rsi < 25:
+        bias, reason = "WAIT", "Oversold bounce risk (RSI < 25)"
+    elif raw_bias == "CALL" and rsi > 75:
+        bias, reason = "WAIT", "Overbought pullback risk (RSI > 75)"
     else:
-        bias = raw_bias
-        reason = f"Clear {bias} setup ({score}%)"
+        bias, reason = raw_bias, f"Confirmed {raw_bias} setup"
 
-    clock = compute_next_entry(key)
+    clock = next_entry_clock(key)
     return {
         "time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         "pair": pair,
         "tf": key,
         "bias": bias,
         "score": int(score),
-        "price": round(price, 5),
+        "price": round(close_p, 5),
         "rsi": round(rsi, 2),
         "entry_ist": clock["ist"],
+        "entry_utc": clock["utc"],
         "reason": reason,
         "status": "PENDING",
     }
 
 
 @st.cache_data(ttl=60)
-def load_market_data(ticker: str, tf: str) -> pd.DataFrame:
+def fetch_market(ticker: str, tf: str) -> pd.DataFrame:
     period = str(TIMEFRAMES[tf]["period"])
     raw = yf.download(
         ticker,
@@ -189,164 +236,129 @@ def load_market_data(ticker: str, tf: str) -> pd.DataFrame:
         auto_adjust=True,
         threads=False,
     )
-    return prepare_df(raw)
+    return prepare_data(raw)
 
 
-st.set_page_config(page_title="v3 Desk", layout="wide")
+st.set_page_config(page_title="v2 Trade Desk", layout="wide")
+st.title("v2 Manual Trade Desk")
+st.caption("v2 layout | Auto-Queue on valid CALL/PUT | Manual WIN/LOSS update | CSV backup daily.")
 
-st.markdown(
-    """
-    <style>
-    .desk-banner {
-        padding: 14px 18px;
-        border-radius: 10px;
-        margin-bottom: 12px;
-        font-weight: 600;
-        border: 1px solid rgba(255,255,255,0.12);
-    }
-    .banner-call { background: rgba(16, 185, 129, 0.16); color: #34d399; }
-    .banner-put  { background: rgba(239, 68, 68, 0.16); color: #f87171; }
-    .banner-wait { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-# Top compact control bar
-hdr1, hdr2, hdr3, hdr4 = st.columns([2.2, 1.2, 1.4, 1.2])
-with hdr1:
-    st.markdown("### v3 Manual Desk")
-with hdr2:
-    pair = st.selectbox("Pair", list(PAIRS.keys()), label_visibility="collapsed")
-with hdr3:
-    tf = st.selectbox("Timeframe", ["5m", "1m", "15m"], label_visibility="collapsed")
-with hdr4:
+c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+with c1:
+    pair = st.selectbox("Pair", list(PAIRS.keys()))
+with c2:
+    tf = st.selectbox("Timeframe", ["5m", "1m", "15m"])
+with c3:
+    min_score = st.selectbox("Min Score", [72, 78, 84], index=0)
+with c4:
     if st.button("Refresh", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
-df = load_market_data(PAIRS[pair], tf)
-entry_clock = compute_next_entry(tf)
-queue_df = load_csv_safe(QUEUE_PATH, QUEUE_COLS)
-logs_df = load_csv_safe(LOGS_PATH, LOG_COLS)
+df = fetch_market(PAIRS[pair], tf)
+clock = next_entry_clock(tf)
 
-tab_chart, tab_queue, tab_logs = st.tabs(
-    [
-        f"Chart & Signal ({pair})",
-        f"Queue ({len(queue_df)})",
-        f"Logs ({len(logs_df)})",
-    ]
-)
+if not df.empty:
+    preview = generate_filtered_trade(pair, tf, df, min_score=min_score)
 
-with tab_chart:
-    if not df.empty:
-        sig = generate_signal(pair, tf, df)
-        bias = str(sig["bias"])
-        banner_cls = (
-            "banner-call" if bias == "CALL" else "banner-put" if bias == "PUT" else "banner-wait"
-        )
-        st.markdown(
-            f'<div class="desk-banner {banner_cls}">'
-            f'{bias} ({sig["score"]}%) &nbsp;|&nbsp; Enter: {entry_clock["ist"]} ({entry_clock["utc"]})'
-            f' &nbsp;|&nbsp; {sig["reason"]}</div>',
-            unsafe_allow_html=True,
-        )
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Current Bias", f"{preview['bias']} ({preview['score']}%)")
+    m2.metric("Enter Time (IST)", clock["ist"])
+    m3.metric("Enter Time (UTC)", clock["utc"])
+    m4.metric("RSI (14)", f"{preview['rsi']}")
 
-        left_col, right_col = st.columns([3.4, 1.1])
-        with left_col:
-            fig = go.Figure()
-            fig.add_trace(
-                go.Candlestick(
-                    x=df.index,
-                    open=df["Open"],
-                    high=df["High"],
-                    low=df["Low"],
-                    close=df["Close"],
-                    name=pair,
-                )
+    if st.button("GENERATE TRADE", type="primary", use_container_width=True):
+        trade = generate_filtered_trade(pair, tf, df, min_score=min_score)
+        if trade["bias"] in ("CALL", "PUT"):
+            q_df = load_csv_safe(QUEUE_PATH, QUEUE_COLS)
+            row = {k: trade[k] for k in QUEUE_COLS}
+            q_df = pd.concat([q_df, pd.DataFrame([row])], ignore_index=True)
+            save_csv_atomic(q_df, QUEUE_PATH)
+            st.success(
+                f"Auto-queued: {trade['pair']} {trade['bias']} ({trade['score']}%) "
+                f"at {trade['entry_ist']} — {trade['reason']}"
             )
-            fig.add_trace(go.Scatter(x=df.index, y=df["EMA9"], name="EMA 9"))
-            fig.add_trace(go.Scatter(x=df.index, y=df["EMA21"], name="EMA 21"))
-            fig.update_layout(
-                height=390,
-                margin=dict(l=8, r=8, t=16, b=8),
-                xaxis_rangeslider_visible=False,
-            )
-            st.plotly_chart(fig, use_container_width=True)
+            st.rerun()
+        else:
+            st.warning(f"No trade queued (WAIT): {trade['reason']}")
 
-        with right_col:
-            st.metric("Price", f"{sig['price']}")
-            st.metric("RSI (14)", f"{sig['rsi']}")
-            st.metric("EMA Trend", "BULL" if df.iloc[-1]["EMA9"] >= df.iloc[-1]["EMA21"] else "BEAR")
-            st.caption(f"Expiry: {TIMEFRAMES[tf]['label']}")
-            if st.button("Queue Signal", type="primary", use_container_width=True):
-                row = {k: sig[k] for k in QUEUE_COLS}
-                updated_q = pd.concat([queue_df, pd.DataFrame([row])], ignore_index=True)
-                save_csv_atomic(updated_q, QUEUE_PATH)
-                st.success("Queued")
-                st.rerun()
+    fig = go.Figure()
+    fig.add_trace(
+        go.Candlestick(
+            x=df.index,
+            open=df["Open"],
+            high=df["High"],
+            low=df["Low"],
+            close=df["Close"],
+            name=pair,
+        )
+    )
+    fig.add_trace(go.Scatter(x=df.index, y=df["EMA9"], name="EMA 9"))
+    fig.add_trace(go.Scatter(x=df.index, y=df["EMA21"], name="EMA 21"))
+    fig.add_trace(go.Scatter(x=df.index, y=df["EMA50"], name="EMA 50"))
+    fig.update_layout(height=360, margin=dict(l=10, r=10, t=20, b=10), xaxis_rangeslider_visible=False)
+    st.plotly_chart(fig, use_container_width=True)
+else:
+    st.warning("Data nahi mila — Refresh dabao.")
 
-        fig_rsi = go.Figure()
-        fig_rsi.add_trace(go.Scatter(x=df.index, y=df["RSI14"], name="RSI 14"))
-        fig_rsi.add_hline(y=76, line_dash="dash")
-        fig_rsi.add_hline(y=24, line_dash="dash")
-        fig_rsi.update_layout(height=150, margin=dict(l=8, r=8, t=12, b=8))
-        st.plotly_chart(fig_rsi, use_container_width=True)
-    else:
-        st.warning("Market data nahi mila — Refresh dabao.")
+st.divider()
+st.subheader("Pending Queue (Baad Mein WIN / LOSS Update Karo)")
+q_df = load_csv_safe(QUEUE_PATH, QUEUE_COLS)
 
-with tab_queue:
-    if queue_df.empty:
-        st.info("Pending queue khali hai.")
-    else:
-        st.dataframe(queue_df, use_container_width=True, hide_index=False)
-        row_idx = st.selectbox("Trade Row", options=list(queue_df.index))
-        b1, b2, b3 = st.columns(3)
+if q_df.empty:
+    st.info("Queue khali hai. GENERATE TRADE dabao.")
+else:
+    st.dataframe(q_df, use_container_width=True)
+    idx = st.selectbox("Select Trade to Update", options=list(q_df.index))
+    b1, b2, b3 = st.columns(3)
 
-        def settle(outcome: str) -> None:
-            row = queue_df.loc[row_idx]
-            rec = {
-                "settled_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                "pair": row["pair"],
-                "tf": row["tf"],
-                "bias": row["bias"],
-                "score": row["score"],
-                "price": row["price"],
-                "result": outcome,
-            }
-            updated_logs = pd.concat([logs_df, pd.DataFrame([rec])], ignore_index=True)
-            save_csv_atomic(updated_logs, LOGS_PATH)
-            save_csv_atomic(queue_df.drop(index=row_idx).reset_index(drop=True), QUEUE_PATH)
+    def settle(outcome: str) -> None:
+        row = q_df.loc[idx]
+        logs_df = load_csv_safe(LOGS_PATH, LOG_COLS)
+        entry = {
+            "settled_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "pair": row["pair"],
+            "tf": row["tf"],
+            "bias": row["bias"],
+            "score": row["score"],
+            "price": row["price"],
+            "result": outcome,
+        }
+        logs_df = pd.concat([logs_df, pd.DataFrame([entry])], ignore_index=True)
+        save_csv_atomic(logs_df, LOGS_PATH)
+        save_csv_atomic(q_df.drop(index=idx).reset_index(drop=True), QUEUE_PATH)
+        st.rerun()
+
+    with b1:
+        if st.button("WIN", use_container_width=True):
+            settle("WIN")
+    with b2:
+        if st.button("LOSS", use_container_width=True):
+            settle("LOSS")
+    with b3:
+        if st.button("DROP", use_container_width=True):
+            save_csv_atomic(q_df.drop(index=idx).reset_index(drop=True), QUEUE_PATH)
             st.rerun()
 
-        with b1:
-            if st.button("WIN", use_container_width=True):
-                settle("WIN")
-        with b2:
-            if st.button("LOSS", use_container_width=True):
-                settle("LOSS")
-        with b3:
-            if st.button("DROP", use_container_width=True):
-                save_csv_atomic(queue_df.drop(index=row_idx).reset_index(drop=True), QUEUE_PATH)
-                st.rerun()
+st.divider()
+st.subheader("Trade Logs & Backup")
+logs_df = load_csv_safe(LOGS_PATH, LOG_COLS)
 
-with tab_logs:
-    if logs_df.empty:
-        st.info("Abhi koi settled trade nahi hai.")
-    else:
-        wins = int((logs_df["result"] == "WIN").sum())
-        losses = int((logs_df["result"] == "LOSS").sum())
-        total = wins + losses
-        wr = (wins / total * 100.0) if total else 0.0
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Wins", wins)
-        m2.metric("Losses", losses)
-        m3.metric("Win Rate", f"{wr:.1f}%")
-        st.dataframe(logs_df, use_container_width=True)
-        st.download_button(
-            "Download v3 CSV Backup",
-            data=logs_df.to_csv(index=False).encode("utf-8"),
-            file_name="v3_trade_logs.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
+if not logs_df.empty:
+    wins = int((logs_df["result"] == "WIN").sum())
+    losses = int((logs_df["result"] == "LOSS").sum())
+    total = wins + losses
+    wr = (wins / total * 100.0) if total else 0.0
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Wins", wins)
+    m2.metric("Losses", losses)
+    m3.metric("Win Rate", f"{wr:.1f}%")
+    st.dataframe(logs_df, use_container_width=True)
+    st.download_button(
+        "Download Daily CSV",
+        data=logs_df.to_csv(index=False).encode("utf-8"),
+        file_name="v2_trade_logs.csv",
+        mime="text/csv",
+    )
+else:
+    st.info("Abhi koi trade settle nahi hua.")
